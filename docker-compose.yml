@@ -1,0 +1,103 @@
+version: '3.8'
+
+volumes:
+  db_storage:
+  n8n_storage:
+  pgadmin_storage:
+
+networks:
+  n8n_network:
+
+services:
+  # -----------------------------------------------------
+  # 1. PostgreSQL (Database)
+  # -----------------------------------------------------
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: n8n-postgres
+    #restart: always
+    restart: no
+    environment:
+      - POSTGRES_USER=n8n_user
+      - POSTGRES_PASSWORD=n8n_password_super_secret  # ⚠️ เปลี่ยนรหัสนี้ด้วย
+      - POSTGRES_DB=n8n_database
+
+    ports:
+      - "5432:5432"
+    volumes:
+      - db_storage:/var/lib/postgresql/data
+      # 1. ส่งไฟล์ SQL เข้าไปรอไว้ที่ /tmp
+      - ./hisdb.sql:/tmp/hisdb.sql
+      # 2. ส่ง Script สร้าง DB เข้าไปที่จุดเริ่มต้นของ Postgres
+      - ./init-hisdb.sh:/docker-entrypoint-initdb.d/init-hisdb.sh
+      # ------------------
+    networks:
+      - n8n_network
+    # Healthcheck: ตรวจสอบว่า DB พร้อมหรือยัง ก่อนให้ n8n เริ่มทำงาน
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U n8n_user -d n8n_database"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # -----------------------------------------------------
+  # 2. n8n (Workflow Automation)
+  # -----------------------------------------------------
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: n8n-app
+    #restart: always
+    restart: no
+    ports:
+      - "5678:5678"
+    environment:
+      # ตั้งค่าทั่วไป
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://localhost:5678/
+      - GENERIC_TIMEZONE=Asia/Bangkok
+      - TZ=Asia/Bangkok
+      - N8N_SECURE_COOKIE=false
+      
+      # ตั้งค่า Database เป็น PostgreSQL
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=n8n_database
+      - DB_POSTGRESDB_USER=n8n_user
+      - DB_POSTGRESDB_PASSWORD=n8n_password_super_secret # ⚠️ ต้องตรงกับข้างบน
+      
+      # ⚠️ สำคัญ: Encryption Key สำหรับเข้ารหัส Credential (ห้ามหาย!)
+      # แนะนำให้เปลี่ยนเป็น string มั่วๆ ยาวๆ
+      - N8N_ENCRYPTION_KEY=miw_test_key_changeme_please 
+    # ⚠️ เพิ่มส่วนนี้: เพื่อให้ n8n คุยกับ Ollama บนเครื่อง Host ได้
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_storage:/home/node/.n8n
+    networks:
+      - n8n_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # -----------------------------------------------------
+  # 3. pgAdmin4 (Database Management UI)
+  # -----------------------------------------------------
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: n8n-pgadmin
+    #restart: always
+    restart: no
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=admin@admin.com      # ⚠️ อีเมลสำหรับล็อกอิน pgAdmin
+      - PGADMIN_DEFAULT_PASSWORD=admin_password    # ⚠️ รหัสผ่านสำหรับล็อกอิน pgAdmin
+    ports:
+      - "5050:80"
+    volumes:
+      - pgadmin_storage:/var/lib/pgadmin
+    networks:
+      - n8n_network
+    depends_on:
+      - postgres

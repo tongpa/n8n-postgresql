@@ -1,0 +1,185 @@
+#version: '3.8'
+
+volumes:
+  db_storage:
+  n8n_storage:
+  pgadmin_storage:
+
+networks:
+  n8n_network:
+
+services:
+  # -----------------------------------------------------
+  # X. Cloudflare Tunnel (เพิ่มส่วนนี้เข้ามา)
+  # -----------------------------------------------------
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: n8n-tunnel
+    restart: always
+    command: ["tunnel", "--protocol", "http2", "run"]
+    environment:
+      - TUNNEL_TOKEN=eyJhIjoiMmY0MGE4Yjk3NzZjZDNhOTkxNzNmMmM2ZWM3MjVkZjEiLCJ0IjoiNjI5OWUyMDgtYmFiZC00MTJiLTllYTEtNWFlMDA5NjFlZjMzIiwicyI6IlkyVmxZMk0xTldRdE56SmhOaTAwWVdZNUxXRTNaakl0WVRVd1pqWmpNREV3TkdFMCJ9
+       # 👈 ใส่ Token ที่ได้จากข้อ 1
+    networks:
+      - n8n_network
+  # -----------------------------------------------------
+  # 0. Nginx (Reverse Proxy + Auto SSL) - เพิ่มใหม่
+  # -----------------------------------------------------
+  nginx:
+    # สร้าง Image จาก Dockerfile ในโฟลเดอร์ nginx (ที่มี script check SSL)
+    build: ./nginx 
+    container_name: n8n-nginx
+    restart: always
+    ports:
+      - "443:443"
+    volumes:
+      # Map folder นี้ออกมา เพื่อให้ Certificate ไม่หายเวลาลบ Container
+      - ./nginx/certs:/etc/nginx/certs
+    networks:
+      - n8n_network
+    depends_on:
+      - n8n
+
+  # -----------------------------------------------------
+  # 1. PostgreSQL (Database)
+  # -----------------------------------------------------
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: n8n-postgres
+    restart: always
+    environment:
+      - POSTGRES_USER=n8n_user
+      - POSTGRES_PASSWORD=n8n_password_super_secret  # ⚠️ เปลี่ยนรหัสนี้ด้วย
+      - POSTGRES_DB=n8n_database
+    # ports:
+    #   - "5432:5432"
+    volumes:
+      - db_storage:/var/lib/postgresql/data
+      - ./hisdb.sql:/tmp/hisdb.sql
+      - ./init-hisdb.sh:/docker-entrypoint-initdb.d/init-hisdb.sh
+    networks:
+      - n8n_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U n8n_user -d n8n_database"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # -----------------------------------------------------
+  # 2. n8n (Workflow Automation)
+  # -----------------------------------------------------
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    #image: naskio/n8n-python
+    container_name: n8n-app
+    restart: always
+    #ports:
+    #   - "5678:5678"  # <-- ปิด Port นี้ เพื่อบังคับให้เข้าผ่าน Nginx (HTTPS) เท่านั้น
+    environment:
+      # --- ตั้งค่า Network & Path ---
+      - N8N_HOST=0.0.0.0
+      #- N8N_HOST=172.30.1.189
+      - N8N_PORT=5678
+      
+      # เปลี่ยนเป็น http เพราะ SSL ถูกจัดการที่ Nginx แล้ว (Internal Traffic)
+      - N8N_PROTOCOL=http
+      
+      # <--- เพื่อบอก n8n ว่ามี Reverse Proxy อยู่ข้างหน้า 1 ตัว (Nginx)
+      - N8N_PROXY_HOPS=1  
+      # ⚠️ สำคัญมาก: บอก n8n ว่าทำงานอยู่ภายใต้ path /n8n/
+      - N8N_PATH=/
+      
+      # ⚠️ สำคัญมาก: Webhook URL ต้องมี https และ /n8n/ ต่อท้าย
+      - WEBHOOK_URL=https://localhost
+
+      # 2. Base URL ของหน้า Editor (ตัวสำคัญที่แก้ปัญหาจอดำ/โหลดไม่ขึ้น)
+      - N8N_EDITOR_BASE_URL=https://localhost
+ 
+      # --- ตั้งค่าทั่วไป ---
+      - GENERIC_TIMEZONE=Asia/Bangkok
+      - TZ=Asia/Bangkok
+      - N8N_SECURE_COOKIE=true
+      
+      # --- ตั้งค่า Database ---
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=n8n_database
+      - DB_POSTGRESDB_USER=n8n_user
+      - DB_POSTGRESDB_PASSWORD=n8n_password_super_secret # ⚠️ ต้องตรงกับข้างบน
+      
+      # --- Encryption Key ---
+      - N8N_ENCRYPTION_KEY=miw_test_key_changeme_please
+      #- N8N_RUNNERS_MODE=internal
+      #- N8N_RUNNERS_ENABLED=true 
+
+      # --- อนุญาตให้ n8n อ่าน/เขียนไฟล์ในโฟลเดอร์ /data ---
+      - N8N_RESTRICT_FILE_ACCESS_TO=/data
+      # --- การจัดการ Storage ตามคำแนะนำใน Log ---
+      - N8N_MIGRATE_FS_STORAGE_PATH=true
+
+      # --- ตั้งค่า Runners (ถ้าใช้ External Runner) ---
+      - N8N_RUNNERS_MODE=external
+      #- N8N_RUNNERS_HOST=n8n-python-runner
+      - N8N_RUNNERS_BROKER_LISTEN_ADDRESS=0.0.0.0
+      #- N8N_RUNNERS_PORT=5679
+      - N8N_RUNNERS_BROKER_PORT=5679
+      #- N8N_NATIVE_PYTHON_RUNNER=true
+
+      - N8N_RUNNERS_AUTH_TOKEN=my_super_secret_token_123
+     
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_storage:/home/node/.n8n
+      - ./data:/data
+    networks:
+      - n8n_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # -----------------------------------------------------
+  # 3. pgAdmin4 (Database Management UI)
+  # -----------------------------------------------------
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: n8n-pgadmin
+    restart: always
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=admin@admin.com     # ⚠️ อีเมลสำหรับล็อกอิน pgAdmin
+      - PGADMIN_DEFAULT_PASSWORD=admin_password   # ⚠️ รหัสผ่านสำหรับล็อกอิน pgAdmin
+    ports:
+      - "5050:80"
+    volumes:
+      - pgadmin_storage:/var/lib/pgadmin
+    networks:
+      - n8n_network
+    depends_on:
+      - postgres
+
+  # -----------------------------------------------------
+  # 4. n8n Python Runner (Python Execution Environment)
+  # -----------------------------------------------------
+  n8n-python-runner:
+    build: ./runner
+    #image: n8nio/runners:latest
+    container_name: n8n-python-runner
+    restart: always
+    #command: [ "javascript","python"]
+    
+    #command: ["n8n-task-runners", "--runner-type", "python"]
+    environment:
+      - N8N_PORT=5679
+      - N8N_RUNNERS_TASK_BROKER_URI=http://n8n-app:5679
+      - N8N_RUNNERS_AUTH_TOKEN=my_super_secret_token_123     
+
+      - N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT=15 	
+      
+
+    volumes:
+      # สำคัญมาก: ต้อง Mount โฟลเดอร์เดียวกันมาที่พาธเดียวกันเป๊ะๆ
+      - ./data:/data 
+    networks:
+      - n8n_network
